@@ -1,3 +1,4 @@
+use std::ops::ControlFlow;
 use tree_sitter::{Node, Tree};
 
 use crate::model::entity::{build_entity_id, SemanticEntity};
@@ -10,152 +11,479 @@ pub fn extract_entities(
     config: &LanguageConfig,
     source_code: &str,
 ) -> Vec<SemanticEntity> {
-    let mut entities = Vec::new();
-    visit_node(
-        tree.root_node(),
+    let mut visitor = ExtractVisitor {
         file_path,
         config,
-        &mut entities,
-        None,
+        entities: Vec::new(),
+        parent_id_stack: Vec::new(),
+    };
+    let _ = walk_tree(
+        tree.root_node(),
+        config,
         source_code.as_bytes(),
         None,
+        None,
+        &mut visitor,
     );
-    entities
+    visitor.entities
 }
 
-fn visit_node(
+/// Check whether a named entity may exist in the AST.
+///
+/// Returns `true` if the name is found via a thorough AST walk that goes
+/// beyond [`extract_entities`] (multi-binding declarations, C-like
+/// declarator chains, etc.). Returns `false` only when the name is
+/// definitely absent.
+pub fn named_entity_may_exist(tree: &Tree, config: &LanguageConfig, source_code: &str, name: &str) -> bool {
+    let mut visitor = DefinitionCheckVisitor { target: name };
+    walk_tree(
+        tree.root_node(),
+        config,
+        source_code.as_bytes(),
+        None,
+        None,
+        &mut visitor,
+    )
+    .is_break()
+}
+
+// ---------------------------------------------------------------------------
+// Tree walk infrastructure
+// ---------------------------------------------------------------------------
+
+/// Controls how the walk proceeds after visiting an entity.
+enum WalkDirective {
+    /// Recurse into container children with this entity as parent scope.
+    Descend,
+    /// Skip container recursion; fall through to default child traversal.
+    Skip,
+}
+
+/// Visitor callbacks for the entity tree walk.
+trait EntityVisitor {
+    /// Called when a named entity is discovered.
+    ///
+    /// * `name` - qualified entity name (HCL qualification already applied)
+    /// * `entity_type` - mapped type (e.g. "function", "class", "module")
+    /// * `node` - tree-sitter AST node
+    /// * `source` - source bytes
+    /// * `enclosing_entity_node_type` - tree-sitter type of the nearest enclosing entity
+    fn on_entity(
+        &mut self,
+        name: &str,
+        entity_type: &str,
+        node: Node,
+        source: &[u8],
+        enclosing_entity_node_type: Option<&'static str>,
+    ) -> ControlFlow<(), WalkDirective>;
+
+    /// Called before descending into container children of an entity.
+    /// `node_type` is the tree-sitter node type of the entity being descended into.
+    fn on_descend(&mut self, _name: &str, _node_type: &str) {}
+
+    /// Called after returning from an entity's container children.
+    fn on_exit(&mut self) {}
+}
+
+/// Walk the AST, discovering entities and delegating to the visitor.
+fn walk_tree(
     node: Node,
-    file_path: &str,
     config: &LanguageConfig,
-    entities: &mut Vec<SemanticEntity>,
-    parent_id: Option<&str>,
     source: &[u8],
+    parent_name: Option<&str>,
     enclosing_entity_node_type: Option<&'static str>,
-) {
+    visitor: &mut impl EntityVisitor,
+) -> ControlFlow<()> {
     let node_type = node.kind();
 
-    // Handle call-based entities (Elixir: def, defmodule, etc.)
+    // Call-based entities (Elixir: def, defmodule, etc.)
+    // Call nodes aren't in entity_node_types, so suppression rules don't
+    // apply and enclosing_entity_node_type passes through unchanged.
+    // Revisit if a language needs suppression rules for call-based containers.
     if node_type == "call" && !config.call_entity_identifiers.is_empty() {
         if let Some((name, entity_type)) = extract_call_entity(node, config, source) {
-            let content_str = node_text(node, source);
-            let content = content_str.to_string();
-            let struct_hash = compute_structural_hash(node, source);
-            let entity = SemanticEntity {
-                id: build_entity_id(file_path, entity_type, &name, parent_id),
-                file_path: file_path.to_string(),
-                entity_type: entity_type.to_string(),
-                name: name.clone(),
-                parent_id: parent_id.map(String::from),
-                content_hash: content_hash(&content),
-                structural_hash: Some(struct_hash),
-                content,
-                start_line: node.start_position().row + 1,
-                end_line: node.end_position().row + 1,
-                metadata: None,
-            };
-
-            let entity_id = entity.id.clone();
-            entities.push(entity);
-
-            // Visit container children for nested entities (defs inside defmodule)
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                if config.container_node_types.contains(&child.kind()) {
-                    let mut inner_cursor = child.walk();
-                    for nested in child.named_children(&mut inner_cursor) {
-                        visit_node(
-                            nested,
-                            file_path,
-                            config,
-                            entities,
-                            Some(&entity_id),
-                            source,
-                            enclosing_entity_node_type,
-                        );
-                    }
-                }
+            let directive = visitor.on_entity(
+                &name, entity_type, node, source, enclosing_entity_node_type,
+            )?;
+            if matches!(directive, WalkDirective::Descend) {
+                visit_container_children(
+                    node, config, source, &name,
+                    enclosing_entity_node_type, visitor,
+                )?;
             }
-            return;
+            return ControlFlow::Continue(());
         }
     }
 
+    // AST entity nodes (functions, classes, etc.)
     if config.entity_node_types.contains(&node_type) {
-        if let Some(name) = extract_name(node, source) {
-            let name = qualify_hcl_name(&name, node_type, parent_id, enclosing_entity_node_type);
-            let entity_type = if node_type == "decorated_definition" {
-                map_decorated_type(node)
-            } else {
-                map_node_type(node_type)
-            };
-            let should_skip = should_skip_entity(config, enclosing_entity_node_type, node_type);
-            if !should_skip {
-                let content_str = node_text(node, source);
-                let content = content_str.to_string();
+        let entity_type = if node_type == "decorated_definition" {
+            map_decorated_type(node)
+        } else {
+            map_node_type(node_type)
+        };
 
-                let struct_hash = compute_structural_hash(node, source);
-                let entity = SemanticEntity {
-                    id: build_entity_id(file_path, entity_type, &name, parent_id),
-                    file_path: file_path.to_string(),
-                    entity_type: entity_type.to_string(),
-                    name: name.clone(),
-                    parent_id: parent_id.map(String::from),
-                    content_hash: content_hash(&content),
-                    structural_hash: Some(struct_hash),
-                    content,
-                    start_line: node.start_position().row + 1,
-                    end_line: node.end_position().row + 1,
-                    metadata: None,
-                };
+        if let Some(name) = extract_name(node, source)
+            .map(|raw| qualify_hcl_name(&raw, node_type, parent_name, enclosing_entity_node_type))
+        {
+            let directive = visitor.on_entity(
+                &name, entity_type, node, source, enclosing_entity_node_type,
+            )?;
 
-                let entity_id = entity.id.clone();
-                entities.push(entity);
-
-                // Visit children for nested entities (methods inside classes, etc.)
-                let next_enclosing_entity_node_type = Some(node_type);
-                let mut cursor = node.walk();
-                for child in node.named_children(&mut cursor) {
-                    if config.container_node_types.contains(&child.kind()) {
-                        let mut inner_cursor = child.walk();
-                        for nested in child.named_children(&mut inner_cursor) {
-                            visit_node(
-                                nested,
-                                file_path,
-                                config,
-                                entities,
-                                Some(&entity_id),
-                                source,
-                                next_enclosing_entity_node_type,
-                            );
-                        }
-                    }
-                }
-                return;
+            // Emit additional bindings from multi-declarator nodes
+            // (e.g. `const a = 1, b = 2` → also emit `b`).
+            // These are leaf entities with no container children.
+            for extra_name in extract_additional_names(node, source, &name) {
+                visitor.on_entity(
+                    &extra_name, entity_type, node, source, enclosing_entity_node_type,
+                )?;
             }
+
+            match directive {
+                WalkDirective::Descend => {
+                    visit_container_children(
+                        node, config, source, &name,
+                        Some(node_type), visitor,
+                    )?;
+                    return ControlFlow::Continue(());
+                }
+                WalkDirective::Skip => {
+                    // Fall through to default child recursion (suppressed entities).
+                }
+            }
+        } else {
+            // Nameless entity node (e.g. Go grouped `var (...)`).
+            // Emit bindings found inside as individual entities.
+            for name in extract_additional_names(node, source, "") {
+                visitor.on_entity(
+                    &name, entity_type, node, source, enclosing_entity_node_type,
+                )?;
+            }
+            // Fall through to default child recursion.
         }
     }
 
-    // For export statements, look inside for the actual declaration
+    // Export statements: drill into the declaration child.
     if node_type == "export_statement" {
         if let Some(declaration) = node.child_by_field_name("declaration") {
-            visit_node(declaration, file_path, config, entities, parent_id, source, enclosing_entity_node_type);
-            return;
+            walk_tree(
+                declaration, config, source, parent_name,
+                enclosing_entity_node_type, visitor,
+            )?;
+            return ControlFlow::Continue(());
         }
     }
 
-    // Recurse into top-level children
+    // Default: recurse into all named children.
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        visit_node(
-            child,
-            file_path,
-            config,
-            entities,
-            parent_id,
-            source,
-            enclosing_entity_node_type,
-        );
+        walk_tree(
+            child, config, source, parent_name,
+            enclosing_entity_node_type, visitor,
+        )?;
+    }
+
+    ControlFlow::Continue(())
+}
+
+/// Recurse into container children of an entity node.
+/// `on_descend`/`on_exit` are always structurally paired.
+fn visit_container_children(
+    node: Node,
+    config: &LanguageConfig,
+    source: &[u8],
+    parent_name: &str,
+    enclosing_entity_node_type: Option<&'static str>,
+    visitor: &mut impl EntityVisitor,
+) -> ControlFlow<()> {
+    visitor.on_descend(parent_name, node.kind());
+    let result = (|| {
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if config.container_node_types.contains(&child.kind()) {
+                let mut inner_cursor = child.walk();
+                for nested in child.named_children(&mut inner_cursor) {
+                    walk_tree(
+                        nested, config, source, Some(parent_name),
+                        enclosing_entity_node_type, visitor,
+                    )?;
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    })();
+    visitor.on_exit();
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Visitors
+// ---------------------------------------------------------------------------
+
+/// Collects [`SemanticEntity`] values from the AST.
+struct ExtractVisitor<'a> {
+    file_path: &'a str,
+    config: &'a LanguageConfig,
+    entities: Vec<SemanticEntity>,
+    parent_id_stack: Vec<String>,
+}
+
+impl EntityVisitor for ExtractVisitor<'_> {
+    fn on_entity(
+        &mut self,
+        name: &str,
+        entity_type: &str,
+        node: Node,
+        source: &[u8],
+        enclosing_entity_node_type: Option<&'static str>,
+    ) -> ControlFlow<(), WalkDirective> {
+        // Call-based entities (e.g. Elixir macros) bypass skip rules since
+        // only AST entity nodes can be suppressed.
+        if node.kind() != "call"
+            && should_skip_entity(self.config, enclosing_entity_node_type, node.kind())
+        {
+            return ControlFlow::Continue(WalkDirective::Skip);
+        }
+
+        let parent_id = self.parent_id_stack.last().map(String::as_str);
+        let content = node_text(node, source).to_string();
+        let struct_hash = compute_structural_hash(node, source);
+
+        let entity = SemanticEntity {
+            id: build_entity_id(self.file_path, entity_type, name, parent_id),
+            file_path: self.file_path.to_string(),
+            entity_type: entity_type.to_string(),
+            name: name.to_string(),
+            parent_id: parent_id.map(String::from),
+            content_hash: content_hash(&content),
+            structural_hash: Some(struct_hash),
+            content,
+            start_line: node.start_position().row + 1,
+            end_line: node.end_position().row + 1,
+            metadata: None,
+        };
+
+        self.entities.push(entity);
+        ControlFlow::Continue(WalkDirective::Descend)
+    }
+
+    fn on_descend(&mut self, name: &str, _node_type: &str) {
+        // Push the last entity's ID so nested entities get the correct parent_id.
+        // Structurally paired with on_exit via visit_container_children.
+        let parent_id = self.parent_id_stack.last().map(String::as_str);
+        if let Some(entity) = self.entities.last() {
+            self.parent_id_stack.push(entity.id.clone());
+        } else {
+            // Fallback: on_descend is only called after on_entity returned Descend.
+            self.parent_id_stack.push(
+                build_entity_id(self.file_path, "", name, parent_id),
+            );
+        }
+    }
+
+    fn on_exit(&mut self) {
+        self.parent_id_stack.pop();
     }
 }
+
+/// Checks whether any entity has a given name, with early exit on match.
+///
+/// Goes beyond [`extract_name`] by scanning multi-binding declarations
+/// for additional names (e.g. `const a = 1, b = 2`, C-like declarator
+/// chains).
+struct DefinitionCheckVisitor<'a> {
+    target: &'a str,
+}
+
+impl DefinitionCheckVisitor<'_> {
+    /// Check multi-binding names beyond what `extract_name` returned.
+    fn check_additional_names(&self, node: Node, source: &[u8]) -> ControlFlow<()> {
+        let names = collect_all_binding_names(node, source);
+        for name in &names {
+            if name == self.target {
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+impl EntityVisitor for DefinitionCheckVisitor<'_> {
+    fn on_entity(
+        &mut self,
+        name: &str,
+        _entity_type: &str,
+        node: Node,
+        source: &[u8],
+        _enclosing_entity_node_type: Option<&'static str>,
+    ) -> ControlFlow<(), WalkDirective> {
+        if name == self.target {
+            return ControlFlow::Break(());
+        }
+
+        // Check additional bindings in multi-declarator nodes.
+        self.check_additional_names(node, source)?;
+
+        ControlFlow::Continue(WalkDirective::Descend)
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Multi-binding extraction
+// ---------------------------------------------------------------------------
+
+/// Node types that represent individual bindings inside multi-declarator nodes.
+const BINDING_NODE_TYPES: &[&str] = &[
+    "variable_declarator", // JS/TS: const a = 1, b = 2
+    "var_spec",            // Go: var (a = 1; b = 2)
+    "const_spec",          // Go: const (A = 1; B = 2)
+    "type_spec",           // Go: type (Foo struct{}; Bar struct{})
+    "type_alias",          // Go: type A = B
+    "init_declarator",     // C/C++: int a = 1, b = 2
+];
+
+/// Collect all resolvable binding names from a node.
+/// Used by `DefinitionCheckVisitor` for thorough name checking.
+fn collect_all_binding_names(node: Node, source: &[u8]) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        let mut cursor = current.walk();
+        for child in current.named_children(&mut cursor) {
+            if BINDING_NODE_TYPES.contains(&child.kind()) {
+                if let Some(name_node) = child.child_by_field_name("name") {
+                    if is_simple_name_node(name_node.kind()) {
+                        names.push(node_text(name_node, source).to_string());
+                    }
+                    // Skip pattern nodes (destructuring) — can't resolve.
+                } else if let Some(id) = extract_name_via_declarator(child, source) {
+                    names.push(id);
+                }
+                continue;
+            }
+            if is_container_or_body(child.kind()) {
+                continue;
+            }
+            stack.push(child);
+        }
+    }
+    // C-like bare declarator fields (e.g. `int a, b;`).
+    collect_declarator_field_names(node, source, &mut names);
+    names
+}
+
+/// Extract names of bindings beyond the first from a multi-declarator node.
+///
+/// `first_name` is the name already returned by `extract_name` (to skip).
+/// For nodes that aren't multi-declarator, returns an empty vec.
+fn extract_additional_names(node: Node, source: &[u8], first_name: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    collect_binding_names(node, source, &mut names);
+    // C-like bare declarator-field children.
+    collect_declarator_field_names(node, source, &mut names);
+    // Remove the first name (already emitted by extract_name).
+    if !first_name.is_empty() {
+        if let Some(pos) = names.iter().position(|n| n == first_name) {
+            names.remove(pos);
+        }
+    }
+    names
+}
+
+/// Collect simple identifier names from known binding node types.
+fn collect_binding_names(node: Node, source: &[u8], names: &mut Vec<String>) {
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        let mut cursor = current.walk();
+        for child in current.named_children(&mut cursor) {
+            if BINDING_NODE_TYPES.contains(&child.kind()) {
+                // Try `name` field (JS/TS, Go).
+                if let Some(name_node) = child.child_by_field_name("name") {
+                    if is_simple_name_node(name_node.kind()) {
+                        names.push(node_text(name_node, source).to_string());
+                    }
+                    // Skip pattern nodes (destructuring) — can't resolve.
+                } else if let Some(id) = extract_name_via_declarator(child, source) {
+                    names.push(id);
+                }
+                continue; // Don't recurse into binding internals.
+            }
+            if is_container_or_body(child.kind()) {
+                continue;
+            }
+            stack.push(child);
+        }
+    }
+}
+
+/// Collect names from C-like `declarator` field children not wrapped
+/// in a binding node (e.g. `int a, b;`).
+fn collect_declarator_field_names(node: Node, source: &[u8], names: &mut Vec<String>) {
+    for i in 0..node.child_count() as u32 {
+        if node.field_name_for_child(i) == Some("declarator") {
+            if let Some(child) = node.child(i) {
+                if BINDING_NODE_TYPES.contains(&child.kind()) {
+                    continue; // Already handled by collect_binding_names.
+                }
+                if let Some(id_node) = unwrap_declarator_to_identifier(child) {
+                    names.push(node_text(id_node, source).to_string());
+                }
+            }
+        }
+    }
+}
+
+/// Scope boundaries that binding scanners should not recurse into.
+fn is_container_or_body(kind: &str) -> bool {
+    matches!(
+        kind,
+        "statement_block"
+            | "block"
+            | "class_body"
+            | "interface_body"
+            | "enum_body"
+            | "declaration_list"   // C++, Rust
+            | "field_declaration_list" // Go, C
+            | "body"              // Elixir
+            | "do_block"          // Elixir
+    )
+}
+
+/// Check if a node is a simple identifier that can be used as a name.
+fn is_simple_name_node(kind: &str) -> bool {
+    matches!(kind, "identifier" | "type_identifier")
+}
+
+/// Extract a name from a C-like declarator chain (init_declarator, etc.).
+fn extract_name_via_declarator(node: Node, source: &[u8]) -> Option<String> {
+    let declarator = node.child_by_field_name("declarator")?;
+    let id_node = unwrap_declarator_to_identifier(declarator)?;
+    Some(node_text(id_node, source).to_string())
+}
+
+/// Walk through C-like declarator wrappers to find the innermost identifier.
+fn unwrap_declarator_to_identifier(node: Node) -> Option<Node> {
+    match node.kind() {
+        "identifier" | "field_identifier" => Some(node),
+        "pointer_declarator" | "function_declarator" | "array_declarator"
+        | "parenthesized_declarator" => {
+            if let Some(inner) = node.child_by_field_name("declarator") {
+                unwrap_declarator_to_identifier(inner)
+            } else {
+                let mut cursor = node.walk();
+                let result = node.named_children(&mut cursor)
+                    .find(|c| c.kind() == "identifier" || c.kind() == "field_identifier");
+                result
+            }
+        }
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
 
 /// Compute the structural hash for an entity, excluding the name token so that
 /// renames of otherwise identical entities produce the same hash.
@@ -451,22 +779,17 @@ fn extract_name(node: Node, source: &[u8]) -> Option<String> {
 fn qualify_hcl_name(
     name: &str,
     node_type: &str,
-    parent_id: Option<&str>,
+    parent_name: Option<&str>,
     enclosing_entity_node_type: Option<&'static str>,
 ) -> String {
     if node_type != "block" || enclosing_entity_node_type != Some("block") {
         return name.to_string();
     }
 
-    match parent_id.and_then(parent_entity_name_from_id) {
+    match parent_name {
         Some(parent_name) => format!("{parent_name}.{name}"),
         None => name.to_string(),
     }
-}
-
-// Extract the entity name portion from an entity id.
-fn parent_entity_name_from_id(parent_id: &str) -> Option<&str> {
-    parent_id.rsplit("::").next()
 }
 
 // Apply language-specific nested entity suppression rules from config.

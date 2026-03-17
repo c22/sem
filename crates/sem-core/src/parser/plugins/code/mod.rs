@@ -17,6 +17,35 @@ thread_local! {
     static PARSER_CACHE: RefCell<HashMap<&'static str, tree_sitter::Parser>> = RefCell::new(HashMap::new());
 }
 
+/// Parse source with the appropriate tree-sitter parser and pass the tree + config to `f`.
+/// Returns `None` if the extension is unsupported or parsing fails.
+fn with_parsed_tree<T>(
+    source: &str,
+    file_path: &str,
+    f: impl FnOnce(&tree_sitter::Tree, &languages::LanguageConfig) -> T,
+) -> Option<T> {
+    let ext = std::path::Path::new(file_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{}", e.to_lowercase()))
+        .unwrap_or_default();
+
+    let config = get_language_config(&ext)?;
+    let language = (config.get_language)()?;
+
+    PARSER_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let parser = cache.entry(config.id).or_insert_with(|| {
+            let mut p = tree_sitter::Parser::new();
+            let _ = p.set_language(&language);
+            p
+        });
+
+        let tree = parser.parse(source.as_bytes(), None)?;
+        Some(f(&tree, config))
+    })
+}
+
 impl SemanticParserPlugin for CodeParserPlugin {
     fn id(&self) -> &str {
         "code"
@@ -27,43 +56,209 @@ impl SemanticParserPlugin for CodeParserPlugin {
     }
 
     fn extract_entities(&self, content: &str, file_path: &str) -> Vec<SemanticEntity> {
-        let ext = std::path::Path::new(file_path)
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| format!(".{}", e.to_lowercase()))
-            .unwrap_or_default();
-
-        let config = match get_language_config(&ext) {
-            Some(c) => c,
-            None => return Vec::new(),
-        };
-
-        let language = match (config.get_language)() {
-            Some(lang) => lang,
-            None => return Vec::new(),
-        };
-
-        PARSER_CACHE.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            let parser = cache.entry(config.id).or_insert_with(|| {
-                let mut p = tree_sitter::Parser::new();
-                let _ = p.set_language(&language);
-                p
-            });
-
-            let tree = match parser.parse(content.as_bytes(), None) {
-                Some(t) => t,
-                None => return Vec::new(),
-            };
-
-            extract_entities(&tree, file_path, config, content)
+        with_parsed_tree(content, file_path, |tree, config| {
+            extract_entities(tree, file_path, config, content)
         })
+        .unwrap_or_default()
+    }
+
+    fn named_entity_may_exist(&self, name: &str, source: &str, file_path: &str) -> bool {
+        with_parsed_tree(source, file_path, |tree, config| {
+            entity_extractor::named_entity_may_exist(tree, config, source, name)
+        })
+        // Can't parse; conservatively assume present.
+        .unwrap_or(true)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_named_entity_may_exist_finds_existing() {
+        let plugin = CodeParserPlugin;
+        let code = "function alpha() { return 1; }\nfunction beta() { return 2; }\n";
+        assert!(plugin.named_entity_may_exist("alpha", code, "test.ts"));
+        assert!(plugin.named_entity_may_exist("beta", code, "test.ts"));
+        assert!(!plugin.named_entity_may_exist("gamma", code, "test.ts"));
+    }
+
+    #[test]
+    fn test_named_entity_may_exist_hcl_qualified_names() {
+        let plugin = CodeParserPlugin;
+        let code = r#"
+resource "aws_instance" "web" {
+  ami = "abc-123"
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+"#;
+        assert!(plugin.named_entity_may_exist("resource.aws_instance.web", code, "main.tf"));
+        assert!(plugin.named_entity_may_exist("resource.aws_instance.web.lifecycle", code, "main.tf"));
+        assert!(!plugin.named_entity_may_exist("lifecycle", code, "main.tf"), "bare nested name should not match");
+    }
+
+    #[test]
+    fn test_named_entity_may_exist_multiple_languages() {
+        let plugin = CodeParserPlugin;
+        assert!(plugin.named_entity_may_exist("greet", "def greet():\n    pass\n", "test.py"));
+        assert!(plugin.named_entity_may_exist("main", "fn main() {}\n", "test.rs"));
+        assert!(!plugin.named_entity_may_exist("missing", "fn main() {}\n", "test.rs"));
+    }
+
+    #[test]
+    fn test_named_entity_may_exist_multi_declarator_js() {
+        let plugin = CodeParserPlugin;
+        let code = "const a = 1, b = 2;";
+        assert!(plugin.named_entity_may_exist("a", code, "test.ts"));
+        assert!(plugin.named_entity_may_exist("b", code, "test.ts"));
+        assert!(!plugin.named_entity_may_exist("c", code, "test.ts"));
+
+        let code = "let x = 1, y = 2;";
+        assert!(plugin.named_entity_may_exist("x", code, "test.ts"));
+        assert!(plugin.named_entity_may_exist("y", code, "test.ts"));
+        assert!(!plugin.named_entity_may_exist("z", code, "test.ts"));
+
+        let code = "var p = 1, q = 2;";
+        assert!(plugin.named_entity_may_exist("p", code, "test.js"));
+        assert!(plugin.named_entity_may_exist("q", code, "test.js"));
+        assert!(!plugin.named_entity_may_exist("r", code, "test.js"));
+    }
+
+    #[test]
+    fn test_named_entity_may_exist_no_false_positive_from_rhs() {
+        let plugin = CodeParserPlugin;
+        assert!(!plugin.named_entity_may_exist("b", "const a = b;", "test.ts"));
+        assert!(!plugin.named_entity_may_exist("foo", "const a = foo();", "test.ts"));
+    }
+
+    #[test]
+    fn test_named_entity_may_exist_no_false_positive_from_named_expression() {
+        let plugin = CodeParserPlugin;
+        assert!(!plugin.named_entity_may_exist("inner", "const a = function inner() {};", "test.ts"));
+        assert!(!plugin.named_entity_may_exist("Inner", "const a = class Inner {};", "test.ts"));
+        assert!(plugin.named_entity_may_exist("a", "const a = function inner() {};", "test.ts"));
+        assert!(plugin.named_entity_may_exist("a", "const a = class Inner {};", "test.ts"));
+    }
+
+    #[test]
+    fn test_named_entity_may_exist_go_grouped_declarations() {
+        let plugin = CodeParserPlugin;
+        let code = "package main\nvar (\n\ta = 1\n\tb = 2\n)\n";
+        assert!(plugin.named_entity_may_exist("a", code, "test.go"));
+        assert!(plugin.named_entity_may_exist("b", code, "test.go"));
+        assert!(!plugin.named_entity_may_exist("c", code, "test.go"));
+
+        let code = "package main\nconst (\n\tA = 1\n\tB = 2\n)\n";
+        assert!(plugin.named_entity_may_exist("A", code, "test.go"));
+        assert!(plugin.named_entity_may_exist("B", code, "test.go"));
+        assert!(!plugin.named_entity_may_exist("C", code, "test.go"));
+
+        let code = "package main\ntype (\n\tFoo struct{}\n\tBar struct{}\n)\n";
+        assert!(plugin.named_entity_may_exist("Foo", code, "test.go"));
+        assert!(plugin.named_entity_may_exist("Bar", code, "test.go"));
+        assert!(!plugin.named_entity_may_exist("Baz", code, "test.go"));
+    }
+
+    #[test]
+    fn test_named_entity_may_exist_go_single_type() {
+        let plugin = CodeParserPlugin;
+        assert!(plugin.named_entity_may_exist("MyInt", "package main\ntype MyInt = int\n", "test.go"));
+        assert!(!plugin.named_entity_may_exist("int", "package main\ntype MyInt = int\n", "test.go"));
+        assert!(plugin.named_entity_may_exist("main", "package main\nfunc main() {}\n", "test.go"));
+        assert!(!plugin.named_entity_may_exist("nope", "package main\nfunc main() {}\n", "test.go"));
+    }
+
+    #[test]
+    fn test_named_entity_may_exist_c_declaration() {
+        let plugin = CodeParserPlugin;
+        assert!(plugin.named_entity_may_exist("a", "int a, b;", "test.c"));
+        assert!(plugin.named_entity_may_exist("b", "int a, b;", "test.c"));
+        assert!(!plugin.named_entity_may_exist("c", "int a, b;", "test.c"));
+
+        assert!(plugin.named_entity_may_exist("x", "int x;", "test.c"));
+        assert!(!plugin.named_entity_may_exist("nope", "int x;", "test.c"));
+
+        assert!(plugin.named_entity_may_exist("a", "int a = 1, b = 2;", "test.c"));
+        assert!(plugin.named_entity_may_exist("b", "int a = 1, b = 2;", "test.c"));
+        assert!(!plugin.named_entity_may_exist("c", "int a = 1, b = 2;", "test.c"));
+
+        assert!(plugin.named_entity_may_exist("a", "int *a, *b;", "test.c"));
+        assert!(plugin.named_entity_may_exist("b", "int *a, *b;", "test.c"));
+        assert!(!plugin.named_entity_may_exist("c", "int *a, *b;", "test.c"));
+    }
+
+    #[test]
+    fn test_named_entity_may_exist_java_multi_field() {
+        let plugin = CodeParserPlugin;
+        let code = "class X { int a, b; }";
+        assert!(plugin.named_entity_may_exist("a", code, "Test.java"));
+        assert!(plugin.named_entity_may_exist("b", code, "Test.java"));
+        assert!(!plugin.named_entity_may_exist("c", code, "Test.java"));
+    }
+
+    #[test]
+    fn test_named_entity_may_exist_csharp_multi_field() {
+        let plugin = CodeParserPlugin;
+        let code = "class X { int a, b; }";
+        assert!(plugin.named_entity_may_exist("a", code, "Test.cs"));
+        assert!(plugin.named_entity_may_exist("b", code, "Test.cs"));
+        assert!(!plugin.named_entity_may_exist("c", code, "Test.cs"));
+    }
+
+    #[test]
+    fn test_named_entity_may_exist_destructured_js() {
+        let plugin = CodeParserPlugin;
+        // Destructured bindings can't be resolved to simple names, so
+        // named_entity_may_exist returns false for names not otherwise found.
+        assert!(!plugin.named_entity_may_exist("z", "const {a} = obj;", "test.ts"));
+        assert!(!plugin.named_entity_may_exist("z", "const [a, b] = arr;", "test.ts"));
+        // Mixed: simple binding found.
+        assert!(plugin.named_entity_may_exist("a", "const a = 1, {b} = obj;", "test.ts"));
+        assert!(!plugin.named_entity_may_exist("c", "const a = 1, {b} = obj;", "test.ts"));
+    }
+
+    #[test]
+    fn test_named_entity_may_exist_no_false_positive_from_params() {
+        let plugin = CodeParserPlugin;
+        assert!(!plugin.named_entity_may_exist("x", "def foo(x=1): pass", "test.py"));
+        assert!(plugin.named_entity_may_exist("foo", "def foo(x=1): pass", "test.py"));
+        assert!(!plugin.named_entity_may_exist("x", "function foo(x: number) {}", "test.ts"));
+        assert!(plugin.named_entity_may_exist("foo", "function foo(x: number) {}", "test.ts"));
+    }
+
+    #[test]
+    fn test_named_entity_may_exist_exported() {
+        let plugin = CodeParserPlugin;
+        assert!(plugin.named_entity_may_exist("hello", "export function hello() {}", "test.ts"));
+        assert!(plugin.named_entity_may_exist("Greeter", "export class Greeter {}", "test.ts"));
+        assert!(!plugin.named_entity_may_exist("missing", "export function hello() {}", "test.ts"));
+    }
+
+    #[test]
+    fn test_named_entity_may_exist_local_destructuring_not_found() {
+        let plugin = CodeParserPlugin;
+        // Local destructured bindings inside function bodies don't affect results.
+        let code = r#"
+export function gamma() { return 1; }
+function f() { const {a} = obj; }
+"#;
+        assert!(plugin.named_entity_may_exist("gamma", code, "test.ts"));
+        assert!(!plugin.named_entity_may_exist("delta", code, "test.ts"));
+    }
+
+    #[test]
+    fn test_extract_entities_multi_declarator() {
+        let plugin = CodeParserPlugin;
+        // extract_entities should now report all bindings, not just the first.
+        let entities = plugin.extract_entities("const a = 1, b = 2;", "test.ts");
+        let names: Vec<&str> = entities.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"a"), "expected 'a' in {:?}", names);
+        assert!(names.contains(&"b"), "expected 'b' in {:?}", names);
+    }
 
     #[test]
     fn test_java_entity_extraction() {
